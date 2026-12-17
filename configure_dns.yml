@@ -1,0 +1,114 @@
+---
+- name: Configure DNS with stubby
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Verify that the target is Fedora
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Fedora"
+        fail_msg: "This playbook supports Fedora only."
+        success_msg: "Fedora detected."
+
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Disable systemd-resolved (if present)
+      ansible.builtin.systemd_service:
+        name: systemd-resolved
+        enabled: false
+        state: stopped
+      when: "'systemd-resolved.service' in ansible_facts.services"
+
+    # Fedora's NetworkManager writes /etc/resolv.conf itself; without this it
+    # would replace the stubby setting on the next connection change.
+    - name: Stop NetworkManager from managing /etc/resolv.conf
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/90-dns-none.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [main]
+          dns=none
+          rc-manager=unmanaged
+      when: "'NetworkManager.service' in ansible_facts.services"
+      notify: Reload NetworkManager
+
+    # On Fedora /etc/resolv.conf is a symlink to systemd-resolved's stub file.
+    - name: Remove /etc/resolv.conf if it exists
+      ansible.builtin.file:
+        path: /etc/resolv.conf
+        state: absent
+
+    - name: Create interim /etc/resolv.conf with nameserver 1.1.1.1
+      ansible.builtin.copy:
+        content: |
+          nameserver 1.1.1.1
+        dest: /etc/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install stubby
+      ansible.builtin.dnf:
+        name: stubby
+        state: present
+        update_cache: true
+
+    - name: Create new stubby.yml configuration (backs up existing file automatically)
+      ansible.builtin.copy:
+        backup: true
+        content: |
+          resolution_type: GETDNS_RESOLUTION_STUB
+          dns_transport_list:
+            - GETDNS_TRANSPORT_TLS
+          tls_authentication: GETDNS_AUTHENTICATION_REQUIRED
+          tls_query_padding_blocksize: 128
+          edns_client_subnet_private: 1
+          round_robin_upstreams: 1
+          idle_timeout: 9000
+          listen_addresses:
+            - 127.0.0.1
+            - 0::1
+          upstream_recursive_servers:
+          ## Cloudflare 1.1.1.1 and 1.0.0.1
+          ## (NOTE: recommend reducing idle_timeout to 9000 if using Cloudflare)
+            - address_data: 1.1.1.1
+              tls_auth_name: "cloudflare-dns.com"
+            - address_data: 1.0.0.1
+              tls_auth_name: "cloudflare-dns.com"
+        dest: /etc/stubby/stubby.yml
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart stubby
+
+    - name: Ensure stubby service is running
+      ansible.builtin.systemd_service:
+        name: stubby
+        state: started
+        enabled: true
+
+    - name: Replace /etc/resolv.conf with nameserver 127.0.0.1
+      ansible.builtin.copy:
+        content: |
+          nameserver 127.0.0.1
+        dest: /etc/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+  handlers:
+    - name: Reload NetworkManager
+      ansible.builtin.systemd_service:
+        name: NetworkManager
+        state: reloaded
+
+    - name: Restart stubby
+      ansible.builtin.systemd_service:
+        name: stubby
+        state: restarted

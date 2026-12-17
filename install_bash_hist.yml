@@ -1,0 +1,254 @@
+---
+- name: Build and install bash-hist
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    # Repository and branch to build from.
+    # Override with:
+    #   ansible-playbook -i inventory install_bash_hist.yml --become -e bash_hist_version=v0.2.0
+    bash_hist_repo: "https://github.com/networkabilityllc/bash-hist.git"
+    bash_hist_version: "main"
+
+    # Where the source and Cargo's download cache live.
+    bash_hist_base: "/opt/bash-hist"
+    bash_hist_src: "{{ bash_hist_base }}/src"
+    bash_hist_cargo_home: "{{ bash_hist_base }}/cargo"
+
+    bash_hist_install_path: "/usr/local/bin/bash-hist"
+
+    # Oldest Rust that builds bash-hist (it uses the 2024 edition).
+    bash_hist_min_rust: "1.85"
+
+    # Rebuild even when the source has not changed:
+    #   ansible-playbook -i inventory install_bash_hist.yml --become -e bash_hist_force_build=true
+    bash_hist_force_build: false
+
+    # Import each user's existing ~/.bash_history into bash-hist once.
+    # bash-hist remembers what it has imported, so re-running is harmless.
+    bash_hist_import: true
+
+    # Timestamp format for bash's own history, set in the same .bashrc block.
+    bash_hist_timeformat: "%F %T  "
+
+    minimum_user_uid: 1000
+    maximum_user_uid: 65533
+
+  tasks:
+    - name: Verify that the target is Fedora
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Fedora"
+        fail_msg: "This playbook supports Fedora only."
+        success_msg: "Fedora detected."
+
+    # Fedora ships a current stable Rust, so no rustup is needed.
+    - name: Install build dependencies
+      ansible.builtin.dnf:
+        name:
+          - acl
+          - cargo
+          - gcc
+          - git
+          - make
+          - rust
+        state: present
+        update_cache: true
+
+    - name: Check Rust version
+      ansible.builtin.command:
+        cmd: rustc --version
+      register: bash_hist_rustc
+      changed_when: false
+
+    - name: Verify Rust is new enough
+      ansible.builtin.assert:
+        that:
+          - (bash_hist_rustc.stdout.split()[1]) is version(bash_hist_min_rust, '>=')
+        fail_msg: >-
+          {{ bash_hist_rustc.stdout }} is too old to build bash-hist;
+          Rust {{ bash_hist_min_rust }} or later is needed.
+        quiet: true
+
+    - name: Create bash-hist build directory
+      ansible.builtin.file:
+        path: "{{ bash_hist_base }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Clone or update bash-hist source
+      ansible.builtin.git:
+        repo: "{{ bash_hist_repo }}"
+        dest: "{{ bash_hist_src }}"
+        version: "{{ bash_hist_version }}"
+        force: true
+      register: bash_hist_git
+
+    - name: Check for an installed bash-hist binary
+      ansible.builtin.stat:
+        path: "{{ bash_hist_install_path }}"
+      register: bash_hist_installed
+
+    - name: Determine whether a build is required
+      ansible.builtin.set_fact:
+        bash_hist_build_required: >-
+          {{
+            bash_hist_force_build | bool
+            or bash_hist_git.changed
+            or not bash_hist_installed.stat.exists
+          }}
+
+    - name: Build bash-hist
+      ansible.builtin.command:
+        cmd: cargo build --release --locked
+        chdir: "{{ bash_hist_src }}"
+      environment:
+        CARGO_HOME: "{{ bash_hist_cargo_home }}"
+      changed_when: true
+      when: bash_hist_build_required | bool
+
+    - name: Install bash-hist binary
+      ansible.builtin.copy:
+        src: "{{ bash_hist_src }}/target/release/bash-hist"
+        dest: "{{ bash_hist_install_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+      when: bash_hist_build_required | bool
+
+    - name: Verify bash-hist installation
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_install_path }} --version"
+      register: bash_hist_version_output
+      changed_when: false
+
+    - name: Display installed bash-hist version
+      ansible.builtin.debug:
+        msg: "{{ bash_hist_version_output.stdout }}"
+
+    # Same user discovery as update_new.yml.
+    - name: Read local user accounts
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Initialize interactive user list
+      ansible.builtin.set_fact:
+        interactive_users: []
+
+    - name: Build list of interactive users
+      ansible.builtin.set_fact:
+        interactive_users: >-
+          {{
+            interactive_users + [
+              {
+                'name': item.key,
+                'home': item.value[4],
+                'gid': item.value[2]
+              }
+            ]
+          }}
+      loop: "{{ getent_passwd | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when:
+        - item.value[1] | int >= minimum_user_uid
+        - item.value[1] | int <= maximum_user_uid
+        - item.value[4] is match('^/home/[^/]+$')
+        - item.value[5] not in ['/sbin/nologin', '/usr/sbin/nologin', '/bin/false']
+
+    - name: Add root to target home directory list
+      ansible.builtin.set_fact:
+        target_homes: >-
+          {{
+            interactive_users + [
+              {
+                'name': 'root',
+                'home': '/root',
+                'gid': '0'
+              }
+            ]
+          }}
+
+    - name: Check target home directories
+      ansible.builtin.stat:
+        path: "{{ item.home }}"
+      loop: "{{ target_homes }}"
+      loop_control:
+        label: "{{ item.home }}"
+      register: target_home_stats
+
+    - name: Keep only existing home directories
+      ansible.builtin.set_fact:
+        target_homes: >-
+          {{
+            target_home_stats.results
+            | selectattr('stat.isdir', 'defined')
+            | selectattr('stat.isdir', 'equalto', true)
+            | map(attribute='item')
+            | list
+          }}
+
+    - name: Include skeleton directory for shell configuration
+      ansible.builtin.set_fact:
+        shell_config_homes: >-
+          {{
+            target_homes + [
+              {
+                'name': 'root',
+                'home': '/etc/skel',
+                'gid': '0'
+              }
+            ]
+          }}
+
+    # The block goes at the end of .bashrc so its Ctrl+R binding is loaded
+    # after the fzf key bindings from update_new.yml and replaces fzf's Ctrl+R.
+    # Run update_new.yml before this playbook on new systems.
+    - name: Configure bash-hist in .bashrc for users, root, and skel
+      ansible.builtin.blockinfile:
+        path: "{{ item.home }}/.bashrc"
+        create: true
+        owner: "{{ item.name }}"
+        group: "{{ item.gid }}"
+        mode: "0644"
+        insertafter: EOF
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - bash-hist"
+        block: |
+          export HISTTIMEFORMAT='{{ bash_hist_timeformat }}'
+          if command -v bash-hist >/dev/null 2>&1; then
+              eval "$(bash-hist init bash)"
+          fi
+      loop: "{{ shell_config_homes }}"
+      loop_control:
+        label: "{{ item.home }}"
+
+    - name: Check for existing bash history files
+      ansible.builtin.stat:
+        path: "{{ item.home }}/.bash_history"
+      loop: "{{ target_homes }}"
+      loop_control:
+        label: "{{ item.home }}"
+      register: bash_hist_histories
+      when: bash_hist_import | bool
+
+    - name: Import existing bash history into bash-hist
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_install_path }} import {{ item.stat.path }}"
+      become: true
+      become_user: "{{ item.item.name }}"
+      environment:
+        HOME: "{{ item.item.home }}"
+      loop: "{{ bash_hist_histories.results }}"
+      loop_control:
+        label: "{{ item.item.home }}"
+      register: bash_hist_import_result
+      changed_when: "'already imported' not in bash_hist_import_result.stdout"
+      when:
+        - bash_hist_import | bool
+        - item.stat is defined
+        - item.stat.exists

@@ -1,0 +1,89 @@
+---
+- name: Configure timezone, NTP, and 24-hour time
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    timezone: "America/Chicago"
+
+    # chrony time sources, one chrony.conf line each. For NIST instead:
+    #   chrony_sources:
+    #     - server time.nist.gov iburst
+    chrony_sources:
+      - pool pool.ntp.org iburst
+
+  tasks:
+    - name: Verify that the target is Fedora
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Fedora"
+        fail_msg: "This playbook supports Fedora only."
+        success_msg: "Fedora detected."
+
+    # Fedora keeps time with chrony rather than systemd-timesyncd.
+    - name: Install chrony and the English locale
+      ansible.builtin.dnf:
+        name:
+          - chrony
+          - glibc-langpack-en
+        state: present
+
+    - name: Set timezone
+      community.general.timezone:
+        name: "{{ timezone }}"
+
+    - name: Disable the default Fedora NTP pool
+      ansible.builtin.replace:
+        path: /etc/chrony.conf
+        regexp: '^pool 2\.fedora\.pool\.ntp\.org'
+        replace: '# pool 2.fedora.pool.ntp.org'
+      notify: Restart chronyd
+
+    - name: Configure chrony time sources
+      ansible.builtin.blockinfile:
+        path: /etc/chrony.conf
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - time sources"
+        insertbefore: BOF
+        block: "{{ chrony_sources | join('\n') }}"
+      notify: Restart chronyd
+
+    - name: Ensure chronyd is enabled and running
+      ansible.builtin.systemd_service:
+        name: chronyd
+        enabled: true
+        state: started
+
+    # Fedora reads all locale settings from /etc/locale.conf.
+    - name: Remove LC_ALL from locale.conf
+      ansible.builtin.lineinfile:
+        path: /etc/locale.conf
+        regexp: '^LC_ALL='
+        state: absent
+
+    - name: Set LANG in locale.conf
+      ansible.builtin.lineinfile:
+        path: /etc/locale.conf
+        regexp: '^LANG='
+        line: 'LANG=en_US.UTF-8'
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Set 24-hour time in locale.conf
+      ansible.builtin.lineinfile:
+        path: /etc/locale.conf
+        regexp: '^LC_TIME='
+        line: 'LC_TIME=C.UTF-8'
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+
+  handlers:
+    - name: Restart chronyd
+      ansible.builtin.systemd_service:
+        name: chronyd
+        state: restarted

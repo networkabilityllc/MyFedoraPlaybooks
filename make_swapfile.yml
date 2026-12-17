@@ -1,0 +1,105 @@
+---
+- name: Configure swap
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    swap_file: /swapfile
+    swap_size: 2G
+
+  tasks:
+    - name: Verify that the target is Fedora
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Fedora"
+        fail_msg: "This playbook supports Fedora only."
+        success_msg: "Fedora detected."
+
+    # Fedora installs on btrfs by default, where a swap file must be created
+    # with copy-on-write off; fallocate + mkswap does not work there.
+    - name: Find the filesystem type that will hold the swap file
+      ansible.builtin.command:
+        cmd: "findmnt -n -o FSTYPE --target {{ swap_file | dirname }}"
+      register: swap_fstype
+      changed_when: false
+
+    - name: Check whether swap file exists
+      ansible.builtin.stat:
+        path: "{{ swap_file }}"
+      register: swapfile
+
+    - name: Create swap file on btrfs
+      ansible.builtin.command:
+        cmd: "btrfs filesystem mkswapfile --size {{ swap_size }} {{ swap_file }}"
+      when:
+        - not swapfile.stat.exists
+        - swap_fstype.stdout == "btrfs"
+      changed_when: true
+
+    - name: Create swap file
+      ansible.builtin.command:
+        cmd: "fallocate -l {{ swap_size }} {{ swap_file }}"
+      when:
+        - not swapfile.stat.exists
+        - swap_fstype.stdout != "btrfs"
+      changed_when: true
+
+    # SELinux only allows swapon on files labelled swapfile_t. The rule is
+    # saved so the label survives a relabel.
+    - name: Install SELinux management tools
+      ansible.builtin.dnf:
+        name: policycoreutils-python-utils
+        state: present
+      when: ansible_selinux.status == "enabled"
+
+    - name: Save SELinux label rule for the swap file
+      community.general.sefcontext:
+        target: "{{ swap_file }}"
+        setype: swapfile_t
+        state: present
+      when: ansible_selinux.status == "enabled"
+
+    - name: Set swap file permissions and SELinux label
+      ansible.builtin.file:
+        path: "{{ swap_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+        setype: "{{ 'swapfile_t' if ansible_selinux.status == 'enabled' else omit }}"
+
+    - name: Check whether swap file is formatted
+      ansible.builtin.command:
+        cmd: "blkid -s TYPE -o value {{ swap_file }}"
+      register: swapfile_type
+      changed_when: false
+      failed_when: false
+
+    - name: Format swap file
+      ansible.builtin.command:
+        cmd: "mkswap {{ swap_file }}"
+      when: swapfile_type.stdout != "swap"
+      changed_when: true
+
+    - name: Check whether swap file is active
+      ansible.builtin.command:
+        cmd: swapon --show=NAME --noheadings
+      register: active_swap
+      changed_when: false
+
+    # Fedora also has zram swap by default; it has the higher priority and
+    # is still used first.
+    - name: Enable swap file
+      ansible.builtin.command:
+        cmd: "swapon {{ swap_file }}"
+      when: swap_file not in active_swap.stdout_lines
+      changed_when: true
+
+    - name: Make swap persistent in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^{{ swap_file | regex_escape }}\s+'
+        line: "{{ swap_file }} none swap defaults 0 0"
+        state: present
+        backup: true
