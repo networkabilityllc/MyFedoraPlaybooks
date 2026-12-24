@@ -268,7 +268,7 @@
           fi
 
           alias dfl='duf --only local'
-          alias clr='source ~/.bashrc'
+          alias clr='unset _FASTFETCH_SHOWN; source ~/.bashrc'
           alias dh='du . -h'
 
           export FZF_DEFAULT_COMMAND='fd --hidden'
