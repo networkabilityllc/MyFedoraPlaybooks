@@ -1,3 +1,4 @@
+
 ---
 - name: Build and install bash-hist
   hosts: localhost
@@ -40,7 +41,7 @@
     - name: Verify that the target is Fedora
       ansible.builtin.assert:
         that:
-          - ansible_distribution == "Fedora"
+          - ansible_facts["distribution"] == "Fedora"
         fail_msg: "This playbook supports Fedora only."
         success_msg: "Fedora detected."
 
@@ -152,7 +153,7 @@
               }
             ]
           }}
-      loop: "{{ getent_passwd | dict2items }}"
+      loop: "{{ ansible_facts['getent_passwd'] | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
       when:
